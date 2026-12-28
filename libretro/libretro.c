@@ -20,6 +20,7 @@
 #include "libretro.h"
 #include "libretro_core_options.inc"
 #include "iretro_extensions.h"
+#include "link_sio.h"
 
 #ifdef _WIN32
 static const char slash = '\\';
@@ -77,6 +78,9 @@ static bool auto_sgb_enabled[2] = {
 
 static uint32_t *frame_buf = NULL;
 static uint32_t *frame_buf_copy = NULL;
+/* The link cable over the frontend's bus (link_sio.c): the last picture
+   finished, since a retro_run then ends by emulated time, not at a vblank. */
+static uint32_t *link_shown_buf = NULL;
 static uint32_t retained_frame_1[256 * 224];
 static uint32_t retained_frame_2[256 * 224];
 static struct retro_log_callback logging;
@@ -300,6 +304,11 @@ static void vblank1(GB_gameboy_t *gb, GB_vblank_type_t type)
     if (type == GB_VBLANK_TYPE_REPEAT) {
         memcpy(GB_get_pixels_output(gb),
                retained_frame_1,
+               GB_get_screen_width(gb) * GB_get_screen_height(gb) * sizeof(uint32_t));
+    }
+    if (link_shown_buf && link_sio_attached()) {
+        memcpy(link_shown_buf,
+               GB_get_pixels_output(gb),
                GB_get_screen_width(gb) * GB_get_screen_height(gb) * sizeof(uint32_t));
     }
     vblank1_occurred = true;
@@ -1319,14 +1328,18 @@ void retro_init(void)
     }
 
     init_output_audio_buffer(16384);
+
+    link_sio_init(environ_cb, log_cb);
 }
 
 void retro_deinit(void)
 {
     free(frame_buf);
     free(frame_buf_copy);
+    free(link_shown_buf);
     frame_buf = NULL;
     frame_buf_copy = NULL;
+    link_shown_buf = NULL;
 
     free_output_audio_buffer();
 
@@ -1430,6 +1443,9 @@ void retro_reset(void)
         init_for_current_model(i);
         GB_reset(&gameboy[i]);
     }
+    if (link_sio_attached()) {
+        link_sio_reset();
+    }
     
     if (emulated_devices == 2) {
         if (GB_get_unmultiplied_clock_rate(&gameboy[0]) != GB_get_unmultiplied_clock_rate(&gameboy[1])) {
@@ -1492,6 +1508,9 @@ void retro_run(void)
             }
         }
     }
+    else if (link_sio_attached()) {
+        link_sio_run_frame();
+    }
     else {
         GB_run_frame(&gameboy[0]);
     }
@@ -1516,6 +1535,12 @@ void retro_run(void)
 
             video_cb(frame_buf_copy, GB_get_screen_width(&gameboy[0]) * emulated_devices, GB_get_screen_height(&gameboy[0]), GB_get_screen_width(&gameboy[0]) * emulated_devices * sizeof(uint32_t));
         }
+    }
+    else if (link_sio_attached()) {
+        video_cb(link_shown_buf,
+                 GB_get_screen_width(&gameboy[0]),
+                 GB_get_screen_height(&gameboy[0]),
+                 GB_get_screen_width(&gameboy[0]) * sizeof(uint32_t));
     }
     else {
         video_cb(frame_buf,
@@ -1600,6 +1625,15 @@ bool retro_load_game(const struct retro_game_info *info)
         GB_load_rom_from_buffer(&gameboy[i], content_data, content_size);
     }
 
+    /* One Game Boy per instance: its serial port can go over the
+       frontend's link bus. */
+    if (emulated_devices == 1 && link_sio_attach(&gameboy[0])) {
+        if (!link_shown_buf) {
+            link_shown_buf = (uint32_t *)malloc(MAX_VIDEO_PIXELS * sizeof(uint32_t));
+        }
+        memset(link_shown_buf, 0, MAX_VIDEO_PIXELS * sizeof(uint32_t));
+    }
+
     bool achievements = true;
     environ_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, &achievements);
 
@@ -1619,6 +1653,7 @@ bool retro_load_game(const struct retro_game_info *info)
 
 void retro_unload_game(void)
 {
+    link_sio_detach();
     for (int i = 0; i < emulated_devices; i++) {
         log_cb(RETRO_LOG_INFO, "Unloading GB: %d\n", emulated_devices);
         GB_free(&gameboy[i]);
